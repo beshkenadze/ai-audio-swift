@@ -9,6 +9,8 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
     case missingTextForForcedAlignment
     case streamUnsupportedForForcedAligner
     case invalidGenKwargs(String)
+    case dtypeUnsupported(String)
+    case serveRequiresSTTModel
 
     var errorDescription: String? { description }
 
@@ -24,6 +26,10 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
             "--stream is not supported for forced aligner models."
         case .invalidGenKwargs(let value):
             "Invalid --gen-kwargs JSON: \(value)"
+        case .dtypeUnsupported(let repo):
+            "--dtype is supported only for Parakeet and Nemotron models: \(repo)"
+        case .serveRequiresSTTModel:
+            "--serve is not supported for forced aligner models."
         }
     }
 }
@@ -86,6 +92,8 @@ private struct Options {
     var prefillStepSize = 2048
     var genKwargsRaw: String? = nil
     var text = ""
+    var computeDType: DType? = nil
+    var serve = false
 
     var temperature: Float? = nil
     var topP: Float? = nil
@@ -150,6 +158,16 @@ private struct Options {
             case "--text":
                 guard let v = it.next() else { throw CLIError.missingValue(arg) }
                 options.text = v
+            case "--serve":
+                options.serve = true
+            case "--dtype":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                switch v {
+                case "bf16": options.computeDType = .bfloat16
+                case "fp16": options.computeDType = .float16
+                case "fp32": options.computeDType = .float32
+                default: throw CLIError.invalidValue(arg, v)
+                }
             case "--help", "-h":
                 printUsage()
                 exit(0)
@@ -162,10 +180,10 @@ private struct Options {
             }
         }
 
-        guard options.audio?.isEmpty == false else {
+        guard options.serve || options.audio?.isEmpty == false else {
             throw CLIError.missingValue("--audio")
         }
-        guard options.outputPath?.isEmpty == false else {
+        guard options.serve || options.outputPath?.isEmpty == false else {
             throw CLIError.missingValue("--output-path")
         }
 
@@ -250,6 +268,8 @@ private struct Options {
                                             stream, text, verbose, prefill_step_size,
                                             frame_threshold
               --text <text>                 Alignment text (required for forced aligner models)
+              --serve                       Load once, then read WAV paths from stdin; one JSON line each
+              --dtype <bf16|fp16|fp32>      Compute dtype for Parakeet and Nemotron. Default: model's (bf16)
               -h, --help                    Show this help
             """
         )
@@ -261,6 +281,9 @@ enum App {
     static func main() async {
         do {
             let options = try Options.parse()
+            // Uncapped MLX can OOM-reboot the machine; set after parsing so --help doesn't touch Metal.
+            let ramGB = Int(ProcessInfo.processInfo.physicalMemory >> 30)
+            MLX.Memory.memoryLimit = min(18, ramGB * 5 / 8) * 1024 * 1024 * 1024
             try await run(options: options)
         } catch {
             fputs("Error: \(error)\n", stderr)
@@ -270,12 +293,20 @@ enum App {
     }
 
     private static func run(options: Options) async throws {
+        var model = try await loadModel(repo: options.model)
+        // The generic loader casts weights to bf16; reload through the typed factory instead.
+        if let dtype = options.computeDType {
+            model = .stt(try await reload(model, repo: options.model, computeDType: dtype))
+        }
+        if options.serve {
+            guard case .stt(let sttModel) = model else { throw AppError.serveRequiresSTTModel }
+            try serve(model: sttModel, options: options)
+            return
+        }
         let inputURL = resolveURL(path: options.audio!)
         guard FileManager.default.fileExists(atPath: inputURL.path) else {
             throw AppError.inputFileNotFound(inputURL.path)
         }
-
-        let model = try await loadModel(repo: options.model)
         let (inputSampleRate, inputAudio) = try loadAudioArray(from: inputURL)
         let audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: model.sampleRate)
 
@@ -300,20 +331,7 @@ enum App {
         let output: STTOutput
         switch model {
         case .stt(let sttModel):
-            var params = sttModel.defaultGenerationParameters
-            params = STTGenerateParameters(
-                maxTokens: options.maxTokens,
-                temperature: options.temperature ?? params.temperature,
-                topP: options.topP ?? params.topP,
-                topK: options.topK ?? params.topK,
-                verbose: options.verbose,
-                language: normalizeLanguage(options.language),
-                chunkDuration: options.chunkDuration,
-                minChunkDuration: options.minChunkDuration ?? params.minChunkDuration,
-                repetitionPenalty: options.repetitionPenalty ?? params.repetitionPenalty,
-                repetitionContextSize: options.repetitionContextSize ?? params.repetitionContextSize,
-                task: options.task
-            )
+            let params = generationParameters(for: sttModel, options: options, verbose: options.verbose)
 
             if options.stream {
                 output = try await runStreaming(model: sttModel, audio: audio, parameters: params)
@@ -450,6 +468,65 @@ enum App {
         }
         if emitted { print() }
         return output
+    }
+
+    private static func reload(_ model: LoadedModel, repo: String, computeDType: DType) async throws -> any STTGenerationModel {
+        let localDir = resolveURL(path: repo)
+        let isLocal = FileManager.default.fileExists(atPath: localDir.appendingPathComponent("config.json").path)
+        guard case .stt(let m) = model else { throw AppError.dtypeUnsupported(repo) }
+        switch m {
+        case is ParakeetModel:
+            return isLocal
+                ? try ParakeetModel.fromDirectory(localDir, computeDType: computeDType)
+                : try await ParakeetModel.fromPretrained(repo, computeDType: computeDType)
+        case is NemotronASRModel:
+            return isLocal
+                ? try NemotronASRModel.fromDirectory(localDir, computeDType: computeDType)
+                : try await NemotronASRModel.fromPretrained(repo, computeDType: computeDType)
+        default:
+            throw AppError.dtypeUnsupported(repo)
+        }
+    }
+
+    private static func generationParameters(
+        for model: any STTGenerationModel, options: Options, verbose: Bool
+    ) -> STTGenerateParameters {
+        let defaults = model.defaultGenerationParameters
+        return STTGenerateParameters(
+            maxTokens: options.maxTokens,
+            temperature: options.temperature ?? defaults.temperature,
+            topP: options.topP ?? defaults.topP,
+            topK: options.topK ?? defaults.topK,
+            verbose: verbose,
+            language: normalizeLanguage(options.language),
+            chunkDuration: options.chunkDuration,
+            minChunkDuration: options.minChunkDuration ?? defaults.minChunkDuration,
+            repetitionPenalty: options.repetitionPenalty ?? defaults.repetitionPenalty,
+            repetitionContextSize: options.repetitionContextSize ?? defaults.repetitionContextSize,
+            task: options.task
+        )
+    }
+
+    /// Line protocol: `{"ready":true}` once, then one JSON line per input path — `{text, decode_s}` or `{error}`.
+    private static func serve(model: any STTGenerationModel, options: Options) throws {
+        let params = generationParameters(for: model, options: options, verbose: false)
+        func reply(_ object: [String: Any]) throws {
+            let json = try JSONSerialization.data(withJSONObject: object)
+            print(String(decoding: json, as: UTF8.self))
+            fflush(stdout)
+        }
+        try reply(["ready": true])
+        while let line = readLine() {
+            do {
+                let (sampleRate, raw) = try loadAudioArray(from: resolveURL(path: line))
+                let audio = try prepareAudioForSTT(raw, inputSampleRate: sampleRate, targetSampleRate: model.sampleRate)
+                let start = CFAbsoluteTimeGetCurrent()
+                let output = model.generate(audio: audio, generationParameters: params)
+                try reply(["text": output.text, "decode_s": CFAbsoluteTimeGetCurrent() - start])
+            } catch {
+                try reply(["error": "\(error)"])
+            }
+        }
     }
 
     private static func loadModel(repo: String) async throws -> LoadedModel {
