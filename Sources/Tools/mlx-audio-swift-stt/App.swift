@@ -1,4 +1,5 @@
 import Foundation
+import HuggingFace
 @preconcurrency import MLX
 import MLXAudioCore
 import MLXAudioSTT
@@ -11,6 +12,7 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
     case invalidGenKwargs(String)
     case dtypeUnsupported(String)
     case serveRequiresSTTModel
+    case invalidServeRequest(String)
 
     var errorDescription: String? { description }
 
@@ -30,6 +32,8 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
             "--dtype is supported only for Parakeet and Nemotron models: \(repo)"
         case .serveRequiresSTTModel:
             "--serve is not supported for forced aligner models."
+        case .invalidServeRequest(let line):
+            "Expected a JSON object with a \"path\" string, got: \(line)"
         }
     }
 }
@@ -300,7 +304,7 @@ enum App {
         }
         if options.serve {
             guard case .stt(let sttModel) = model else { throw AppError.serveRequiresSTTModel }
-            try serve(model: sttModel, options: options)
+            try await serve(model: sttModel, options: options)
             return
         }
         let inputURL = resolveURL(path: options.audio!)
@@ -507,18 +511,36 @@ enum App {
         )
     }
 
-    /// Line protocol: `{"ready":true}` once, then one JSON line per input path — `{text, decode_s}` or `{error}`.
-    private static func serve(model: any STTGenerationModel, options: Options) throws {
-        let params = generationParameters(for: model, options: options, verbose: false)
+    /// omni-bench process-engine protocol v1: one handshake line `{"ready":true, "protocol":1, "engine", "backend",
+    /// "model"}`, then for each request line `{"path", "language"?}` one reply `{"text", "decode_s"}` or `{"error"}`.
+    /// Other stdout lines (library logs) may precede the handshake; clients skip lines that are not JSON objects.
+    private static func serve(model: any STTGenerationModel, options: Options) async throws {
         func reply(_ object: [String: Any]) throws {
             let json = try JSONSerialization.data(withJSONObject: object)
             print(String(decoding: json, as: UTF8.self))
             fflush(stdout)
         }
-        try reply(["ready": true])
+        let build = buildInfo()
+        try reply([
+            "ready": true,
+            "protocol": 1,
+            "engine": build["engine"] ?? NSNull(),
+            "backend": build["backend"] ?? NSNull(),
+            "model": [
+                "id": options.model,
+                "quantization": options.computeDType.map(dtypeName) ?? NSNull(),
+                "weights": (try? await weightsURL(repo: options.model))?.path ?? NSNull(),
+            ] as [String: Any],
+        ])
         while let line = readLine() {
             do {
-                let (sampleRate, raw) = try loadAudioArray(from: resolveURL(path: line))
+                guard let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let path = request["path"] as? String
+                else { throw AppError.invalidServeRequest(line) }
+                var requestOptions = options
+                if let language = request["language"] as? String { requestOptions.language = language }
+                let params = generationParameters(for: model, options: requestOptions, verbose: false)
+                let (sampleRate, raw) = try loadAudioArray(from: resolveURL(path: path))
                 let audio = try prepareAudioForSTT(raw, inputSampleRate: sampleRate, targetSampleRate: model.sampleRate)
                 let start = CFAbsoluteTimeGetCurrent()
                 let output = model.generate(audio: audio, generationParameters: params)
@@ -527,6 +549,41 @@ enum App {
                 try reply(["error": "\(error)"])
             }
         }
+    }
+
+    /// Engine identity written at build time next to the executable (`<executable>.buildinfo.json`); empty if absent.
+    private static func buildInfo() -> [String: Any] {
+        guard let executable = Bundle.main.executableURL,
+              let data = try? Data(contentsOf: executable.appendingPathExtension("buildinfo.json")),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [:] }
+        return info
+    }
+
+    private static func dtypeName(_ dtype: DType) -> String {
+        switch dtype {
+        case .float16: "fp16"
+        case .bfloat16: "bf16"
+        case .float32: "fp32"
+        default: "\(dtype)"
+        }
+    }
+
+    /// The single safetensors file of the loaded checkpoint, or its directory when there are several.
+    /// Fails for checkpoints without safetensors; the handshake then reports no weights.
+    private static func weightsURL(repo: String) async throws -> URL {
+        let local = resolveURL(path: repo)
+        let dir: URL
+        if FileManager.default.fileExists(atPath: local.appendingPathComponent("config.json").path) {
+            dir = local
+        } else if let repoID = Repo.ID(rawValue: repo) {
+            dir = try await ModelUtils.resolveOrDownloadModel(repoID: repoID, requiredExtension: "safetensors")
+        } else {
+            throw AppError.unsupportedModelRepo(repo)
+        }
+        let weights = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "safetensors" }
+        return weights.count == 1 ? weights[0] : dir
     }
 
     private static func loadModel(repo: String) async throws -> LoadedModel {
