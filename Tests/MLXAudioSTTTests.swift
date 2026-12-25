@@ -2889,6 +2889,37 @@ struct ParakeetSTTTests {
         #expect(text == " hello.")
     }
 
+    @Test func sentenceWordsCarryTheirTokensTimings() throws {
+        let sentence = ParakeetAlignedSentence(text: " Hello world.", tokens: [
+            .init(id: 1, text: " Hel", start: 0.0, duration: 0.1),
+            .init(id: 2, text: "lo", start: 0.1, duration: 0.1),
+            .init(id: 3, text: " world", start: 0.3, duration: 0.2),
+            .init(id: 4, text: ".", start: 0.5, duration: 0.25),
+        ])
+
+        #expect(sentence.words.map(\.text) == ["Hello", "world."])
+        #expect(sentence.words.map(\.start) == [0.0, 0.3])
+        #expect(sentence.words.map(\.end) == [0.2, 0.75])
+
+        let result = NemoAlignedResult(text: sentence.text, sentences: [sentence])
+        let words = try #require(result.segments.first?["words"] as? [[String: Any]])
+        #expect(words.map { $0["text"] as? String } == ["Hello", "world."])
+        #expect(words.map { $0["start"] as? Double } == [0.0, 0.3])
+    }
+
+    @Test func sentenceWordsFollowSpokenOrderWhenMergedTimesDisagree() {
+        // Merged chunks can place a later token's start before an earlier one's.
+        let sentence = ParakeetAlignedSentence(text: " Hello world", tokens: [
+            .init(id: 1, text: " Hel", start: 10.0, duration: 0.1),
+            .init(id: 2, text: "lo", start: 10.25, duration: 0.25),
+            .init(id: 3, text: " world", start: 10.125, duration: 0.25),
+        ])
+
+        #expect(sentence.words.map(\.text) == ["Hello", "world"])
+        #expect(sentence.words.map(\.start) == [10.0, 10.125])
+        #expect(sentence.words.map(\.end) == [10.5, 10.375])
+    }
+
     @Test func alignmentSentenceAndMergeUtilities() throws {
         let tokens: [ParakeetAlignedToken] = [
             .init(id: 1, text: "Hi", start: 0.0, duration: 0.2),
@@ -4395,6 +4426,24 @@ struct WhisperNetworkTests {
         #expect(model.config.modelType == "whisper")
         #expect(!output.text.isEmpty)
         #expect(output.generationTokens > 0)
+    }
+
+    @Test func whisperDetectsTheLanguageOfEnglishSpeech() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["MLXAUDIO_ENABLE_NETWORK_TESTS"] == "1" else {
+            print("Skipping network Whisper language test. Set MLXAUDIO_ENABLE_NETWORK_TESTS=1 to enable.")
+            return
+        }
+
+        let repo = env["MLXAUDIO_WHISPER_REPO"] ?? "openai/whisper-tiny"
+        let model = try await WhisperModel.fromPretrained(repo)
+        let audio = try loadSTTNetworkFixture(sampleRate: 16000)
+
+        let languages = model.detectLanguage(audio: audio)
+
+        #expect(languages.first?.language == "en")
+        #expect(languages.map(\.probability) == languages.map(\.probability).sorted(by: >))
+        #expect(abs(languages.map(\.probability).reduce(0, +) - 1) < 0.01)
     }
 
     @Test func whisperStreamingYieldsIncrementalTokens() async throws {

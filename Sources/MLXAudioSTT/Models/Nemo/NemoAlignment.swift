@@ -18,13 +18,22 @@ public struct NemoAlignedToken: Sendable {
     }
 }
 
+public struct NemoAlignedWord: Sendable {
+    public let text: String
+    public let start: Double
+    public let end: Double
+}
+
 public struct NemoAlignedSentence: Sendable {
     public let text: String
     public let tokens: [NemoAlignedToken]
+    /// As spoken, which `text` follows; merged chunks can leave their times out of order.
+    private let spokenTokens: [NemoAlignedToken]
 
     public init(text: String, tokens: [NemoAlignedToken]) {
         self.text = text
         self.tokens = tokens.sorted { $0.start < $1.start }
+        self.spokenTokens = tokens
     }
 
     public var start: Double {
@@ -37,6 +46,26 @@ public struct NemoAlignedSentence: Sendable {
 
     public var duration: Double {
         end - start
+    }
+
+    /// The sentence's words with their tokens' timings. A token whose text starts with a space
+    /// (SentencePiece `▁`) starts a word; the rest, punctuation included, extend the current one.
+    public var words: [NemoAlignedWord] {
+        var groups: [[NemoAlignedToken]] = []
+        for token in spokenTokens {
+            if token.text.hasPrefix(" ") || groups.isEmpty {
+                groups.append([token])
+            } else {
+                groups[groups.count - 1].append(token)
+            }
+        }
+        return groups.compactMap { group in
+            let text = group.map(\.text).joined().trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty, let start = group.map(\.start).min(), let end = group.map(\.end).max() else {
+                return nil
+            }
+            return NemoAlignedWord(text: text, start: start, end: end)
+        }
     }
 }
 
@@ -55,6 +84,7 @@ public struct NemoAlignedResult: Sendable {
                 "text": $0.text,
                 "start": $0.start,
                 "end": $0.end,
+                "words": $0.words.map { ["text": $0.text, "start": $0.start, "end": $0.end] as [String: Any] },
             ]
         }
     }
